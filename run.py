@@ -85,6 +85,9 @@ def frontend_is_stale() -> bool:
         FRONTEND / "package.json",
         *(FRONTEND / "src").rglob("*"),
     ]
+    plugin_ui = os.getenv("STUDIO_PLUGIN_UI")
+    if plugin_ui:
+        sources.extend(Path(plugin_ui).resolve().parent.rglob("*"))
     return any(path.is_file() and path.stat().st_mtime > built_at for path in sources)
 
 

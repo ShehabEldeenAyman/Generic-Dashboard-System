@@ -6,6 +6,7 @@ Run with: ``python run.py`` (or ``python -m uvicorn pipeline.playground_server:a
 from __future__ import annotations
 
 from copy import deepcopy
+import importlib
 import mimetypes
 import os
 from pathlib import Path
@@ -604,10 +605,18 @@ def preview_artifact(run_id: str, artifact_id: str) -> dict[str, Any]:
     return response
 
 
-# Serve the built React app (``npm run build``) from the same origin as the API.
-# Mounted last so every /api route above takes precedence.
 FRONTEND_DIST = Path(
     os.getenv("FRONTEND_DIST", str(Path(__file__).resolve().parents[1] / "frontend" / "dist"))
 )
+PLUGINS = [name.strip() for name in os.getenv("STUDIO_PLUGINS", "").split(",") if name.strip()]
+for _plugin_name in PLUGINS:
+    _plugin = importlib.import_module(_plugin_name)
+    _router = getattr(_plugin, "router", None)
+    if _router is not None:
+        app.include_router(_router)
+    _ops = getattr(_plugin, "operations", None)
+    if _ops:
+        operations.OPERATIONS.update(_ops)
+
 if (FRONTEND_DIST / "index.html").is_file():
     app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
