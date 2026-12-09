@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -108,24 +109,99 @@ def uvicorn_command(host: str, port: int, reload: bool) -> list[str]:
     return command + ["--reload"] if reload else command
 
 
+def _use_child_sessions() -> bool:
+    return os.name == "posix" and os.getpid() != os.getpgrp()
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _stop_processes(processes: list[subprocess.Popen], use_pgid: bool, timeout: float = 5.0) -> None:
+    for process in processes:
+        if use_pgid:
+            if process.poll() is None or _group_alive(process.pid):
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        elif process.poll() is None:
+            process.terminate()
+
+    deadline = time.monotonic() + timeout
+    for process in processes:
+        while process.poll() is None or (use_pgid and _group_alive(process.pid)):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                time.sleep(0.1)
+            except KeyboardInterrupt:
+                deadline = 0.0
+                break
+
+    for process in processes:
+        still_alive = process.poll() is None or (use_pgid and _group_alive(process.pid))
+        if still_alive:
+            if use_pgid:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                process.kill()
+        try:
+            process.wait(timeout=2)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            pass
+
+
 def run_together(commands: list[tuple[list[str], Path]]) -> int:
     """Run processes side by side; stop all of them when one exits or on Ctrl+C."""
-    processes = [subprocess.Popen(command, cwd=cwd) for command, cwd in commands]
+    use_pgid = _use_child_sessions()
+    processes = [
+        subprocess.Popen(command, cwd=cwd, start_new_session=use_pgid)
+        for command, cwd in commands
+    ]
     try:
         while all(process.poll() is None for process in processes):
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
     finally:
-        for process in processes:
-            if process.poll() is None:
-                process.terminate()
-        for process in processes:
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
+        _stop_processes(processes, use_pgid)
     return max((process.returncode or 0) for process in processes)
+
+
+def _install_signal_handlers() -> dict[int, object]:
+    previous: dict[int, object] = {}
+
+    def handle_signal(signum: int, _frame) -> None:
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, handle_signal)
+        except (OSError, ValueError):
+            pass
+    return previous
+
+
+def _restore_signal_handlers(previous: dict[int, object]) -> None:
+    for sig, handler in previous.items():
+        try:
+            signal.signal(sig, handler)
+        except (OSError, ValueError):
+            pass
 
 
 def main() -> int:
@@ -138,24 +214,36 @@ def main() -> int:
     check_backend_dependencies()
     ensure_reasoner()
 
-    if arguments.dev:
-        ensure_frontend_dependencies()
-        proxy_host = "127.0.0.1" if arguments.host in {"0.0.0.0", "::"} else arguments.host
-        os.environ["PIPELINE_API_URL"] = f"http://{proxy_host}:{arguments.port}"  # read by vite.config.js
-        print(f"Backend: http://{arguments.host}:{arguments.port}   Frontend: http://localhost:5173")
-        return run_together([
-            (uvicorn_command(arguments.host, arguments.port, reload=True), ROOT),
-            ([npm(), "run", "dev"], FRONTEND),
-        ])
-
-    build_frontend(force=arguments.rebuild)
-    print(f"Semantic Pipeline Studio: http://{arguments.host}:{arguments.port}")
+    previous_handlers = _install_signal_handlers()
     try:
-        return subprocess.run(
-            uvicorn_command(arguments.host, arguments.port, reload=False), cwd=ROOT
-        ).returncode
+        if arguments.dev:
+            ensure_frontend_dependencies()
+            proxy_host = "127.0.0.1" if arguments.host in {"0.0.0.0", "::"} else arguments.host
+            os.environ["PIPELINE_API_URL"] = f"http://{proxy_host}:{arguments.port}"  # read by vite.config.js
+            print(f"Backend: http://{arguments.host}:{arguments.port}   Frontend: http://localhost:5173")
+            return run_together([
+                (uvicorn_command(arguments.host, arguments.port, reload=True), ROOT),
+                ([npm(), "run", "dev"], FRONTEND),
+            ])
+
+        build_frontend(force=arguments.rebuild)
+        print(f"Semantic Pipeline Studio: http://{arguments.host}:{arguments.port}")
+        use_pgid = _use_child_sessions()
+        proc = subprocess.Popen(
+            uvicorn_command(arguments.host, arguments.port, reload=False),
+            cwd=ROOT,
+            start_new_session=use_pgid,
+        )
+        try:
+            return proc.wait()
+        finally:
+            _stop_processes([proc], use_pgid)
     except KeyboardInterrupt:
         return 0
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    finally:
+        _restore_signal_handlers(previous_handlers)
 
 
 if __name__ == "__main__":
