@@ -11,6 +11,7 @@ import ReasoningView from './views/ReasoningView.jsx'
 import GraphView from './views/GraphView.jsx'
 import QueryView from './views/QueryView.jsx'
 import OrchestrationView from './views/OrchestrationView.jsx'
+import pluginViews from 'virtual:studio-plugins'
 
 const NAV = [
   { id: 'overview', label: 'Overview', icon: 'home' },
@@ -21,6 +22,7 @@ const NAV = [
   { id: 'graph', label: 'Knowledge graph', icon: 'database' },
   { id: 'query', label: 'Query & Agent', icon: 'agent' },
   { id: 'orchestration', label: 'Agent orchestration', icon: 'flow' },
+  ...pluginViews.map(({ id, label, icon }) => ({ id, label, icon })),
 ]
 const VIEW_IDS = new Set(NAV.map((item) => item.id))
 const RUN_KEY = 'semantic-data-studio.dataset'
@@ -217,6 +219,11 @@ export default function App() {
         <div hidden={view !== 'orchestration'}>
           <OrchestrationView config={config} store={store} onRefreshStore={refreshStore} active={view === 'orchestration'} />
         </div>
+        {pluginViews.map(({ id, View }) => (
+          <div key={id} hidden={view !== id}>
+            <View config={config} store={store} navigate={navigate} active={view === id} />
+          </div>
+        ))}
         {!config && !notice && <div className="boot"><Button variant="ghost" busy>Connecting to the API</Button></div>}
       </main>
     </div>
